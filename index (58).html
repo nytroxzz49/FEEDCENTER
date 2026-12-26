@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mon tri YouTube</title>
+<style>
+:root{color-scheme:light dark;--fond:#eef0f4;--carte:#fff;--texte:#161a23;--doux:#596070;--accent:#c4161c}
+@media (prefers-color-scheme:dark){:root{--fond:#141824;--carte:#1e2332;--texte:#eef0f6;--doux:#a5adc0;--accent:#ff7a70}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--fond);color:var(--texte);font:16px/1.45 system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:32px 16px}
+h1{margin:0 0 4px;font-size:2.2rem;letter-spacing:-.02em}
+p,small{color:var(--doux)}
+button{font:inherit;font-weight:600;border:0;border-radius:6px;padding:12px 20px;margin-right:16px;background:var(--accent);color:var(--fond);cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+#videos{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:20px}
+article{background:var(--carte);border-radius:10px;overflow:hidden}
+article img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block}
+article div{padding:12px}
+article a{display:block;color:inherit;font-weight:600;text-decoration:none}
+article small{display:block;margin-top:6px}
+article a.lien{margin-top:8px;color:var(--accent);font-weight:400;font-size:.85rem;word-break:break-all;text-decoration:underline}
+</style>
+<script src="https://accounts.google.com/gsi/client" async></script>
+</head>
+<body>
+<main>
+  <h1>Mon tri YouTube</h1>
+  <p>Les nouvelles vidéos de tes abonnements, les plus susceptibles de te plaire en premier.</p>
+  <button id="bouton">Lier mon compte YouTube</button>
+  <label><input type="checkbox" id="tout"> Voir toutes les nouveautés</label>
+  <p id="etat" role="status"></p>
+  <div id="videos"></div>
+</main>
+<script>
+// Colle ici ton ID client Google (voir les étapes d'installation)
+const CLIENT_ID = "85560380490-q9aleo73p655la87ibvjic99jgae06oa.apps.googleusercontent.com";
+const JOURS = 14; // ancienneté maximale des vidéos
+
+let jeton = null, client = null, resultats = [], aDesGouts = false;
+const $ = id => document.getElementById(id);
+const dire = t => $("etat").textContent = t;
+const paquets = (l, n) => Array.from({length: Math.ceil(l.length / n)}, (_, i) => l.slice(i * n, (i + 1) * n));
+const VIDES = new Set("avec pour dans les des une sur que qui est pas mon the and for with this that you how video".split(" "));
+const mots = t => [...new Set(t.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").match(/[a-z0-9]{3,}/g) || [])].filter(m => !VIDES.has(m));
+
+async function api(chemin, params) {
+  const r = await fetch(`https://www.googleapis.com/youtube/v3/${chemin}?${new URLSearchParams(params)}`,
+    {headers: {Authorization: "Bearer " + jeton}});
+  const d = await r.json();
+  if (!r.ok) throw Object.assign(new Error(d.error?.message || r.status), {code: r.status});
+  return d;
+}
+
+async function abonnements() {
+  const liste = [];
+  let page;
+  do {
+    const d = await api("subscriptions", {part: "snippet", mine: true, maxResults: 50, ...(page && {pageToken: page})});
+    liste.push(...d.items.map(a => a.snippet.resourceId.channelId));
+    page = d.nextPageToken;
+  } while (page);
+  return liste;
+}
+
+async function charger() {
+  $("bouton").disabled = true;
+  $("videos").replaceChildren();
+  resultats = [];
+  try {
+    dire("Lecture de tes abonnements…");
+    const chaines = await abonnements();
+    if (!chaines.length) return dire("Aucun abonnement trouvé sur ce compte.");
+
+    const playlists = [];
+    for (const lot of paquets(chaines, 50)) {
+      const d = await api("channels", {part: "contentDetails", id: lot.join(","), maxResults: 50});
+      playlists.push(...(d.items || []).map(c => c.contentDetails.relatedPlaylists.uploads).filter(Boolean));
+    }
+
+    const limite = Date.now() - JOURS * 864e5;
+    const recentes = [];
+    let fait = 0;
+    for (const lot of paquets(playlists, 8)) {
+      await Promise.all(lot.map(async id => {
+        try {
+          const d = await api("playlistItems", {part: "contentDetails", playlistId: id, maxResults: 5});
+          for (const v of d.items)
+            if (Date.parse(v.contentDetails.videoPublishedAt) > limite) recentes.push(v.contentDetails.videoId);
+        } catch (e) { if (e.code !== 404) throw e; } // chaîne sans vidéo
+      }));
+      fait += lot.length;
+      dire(`Recherche des nouveautés : ${fait}/${playlists.length} chaînes…`);
+    }
+
+    // Tes goûts, d'après tes 50 derniers « J'aime »
+    const aimees = (await api("videos", {part: "snippet", myRating: "like", maxResults: 50})).items || [];
+    const parChaine = {}, parGenre = {}, parMot = {};
+    const plus = (o, k) => o[k] = (o[k] || 0) + 1;
+    for (const {snippet: s} of aimees) {
+      plus(parChaine, s.channelId);
+      plus(parGenre, s.categoryId);
+      mots(s.title).forEach(m => plus(parMot, m));
+    }
+    aDesGouts = aimees.length > 0;
+
+    for (const lot of paquets(recentes, 50)) {
+      const d = await api("videos", {part: "snippet,statistics", id: lot.join(",")});
+      for (const v of d.items) {
+        const s = v.snippet;
+        const chaine = Math.min(parChaine[s.channelId] || 0, 3);
+        const genre = (parGenre[s.categoryId] || 0) / (aimees.length || 1);
+        const communs = mots(s.title).filter(m => parMot[m] >= 2).slice(0, 3);
+        const appreciation = Math.min((+v.statistics.likeCount || 0) / (+v.statistics.viewCount || 1) / 0.05, 1);
+        const fraicheur = Math.max(0, 1 - (Date.now() - Date.parse(s.publishedAt)) / (JOURS * 864e5));
+        const raisons = [];
+        if (chaine) raisons.push("tu as déjà aimé cette chaîne");
+        if (genre >= 0.2) raisons.push("un genre que tu aimes");
+        if (communs.length) raisons.push("sujet : " + communs.join(", "));
+        resultats.push({v, raisons, note: chaine * 2 + genre * 4 + communs.length + appreciation + fraicheur});
+      }
+    }
+    resultats.sort((a, b) => b.note - a.note);
+    afficher();
+  } catch (e) {
+    dire("Erreur YouTube : " + e.message);
+  } finally {
+    $("bouton").disabled = false;
+    $("bouton").textContent = "Actualiser";
+  }
+}
+
+function creer(balise, texte, parent) {
+  const e = document.createElement(balise);
+  e.textContent = texte;
+  parent.append(e);
+  return e;
+}
+
+function afficher() {
+  const liste = resultats.filter(r => $("tout").checked || !aDesGouts || r.raisons.length);
+  $("videos").replaceChildren();
+  for (const {v, raisons} of liste) {
+    const url = "https://www.youtube.com/watch?v=" + v.id;
+    const carte = creer("article", "", $("videos"));
+    const image = creer("img", "", carte);
+    image.src = v.snippet.thumbnails.medium.url;
+    image.alt = "";
+    const bloc = creer("div", "", carte);
+    const titre = creer("a", v.snippet.title, bloc);
+    creer("small", `${v.snippet.channelTitle}, le ${new Date(v.snippet.publishedAt).toLocaleDateString("fr-FR")}`, bloc);
+    if (raisons.length) creer("small", "Pourquoi : " + raisons.join(" ; "), bloc);
+    const lien = creer("a", url, bloc);
+    lien.className = "lien";
+    for (const a of [titre, lien]) Object.assign(a, {href: url, target: "_blank", rel: "noopener"});
+  }
+  dire(liste.length ? `${liste.length} vidéo(s) des ${JOURS} derniers jours.` : "Rien pour l'instant. Coche « Voir toutes les nouveautés ».");
+}
+
+$("tout").onchange = () => { if (resultats.length) afficher(); };
+$("bouton").onclick = () => {
+  if (CLIENT_ID.startsWith("COLLE")) return dire("Il manque l'ID client Google dans le code (ligne CLIENT_ID).");
+  if (!window.google) return dire("La connexion Google n'a pas chargé. Recharge la page.");
+  client ??= google.accounts.oauth2.initTokenClient({
+    client_id: CLIENT_ID,
+    scope: "https://www.googleapis.com/auth/youtube.readonly",
+    callback: r => {
+      if (r.error) return dire("Connexion refusée.");
+      jeton = r.access_token;
+      charger();
+    },
+    error_callback: () => dire("La fenêtre de connexion a été fermée ou bloquée.")
+  });
+  client.requestAccessToken();
+};
+</script>
+</body>
+</html>
