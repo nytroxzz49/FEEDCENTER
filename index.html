@@ -21,6 +21,15 @@ article div{padding:12px}
 article a{display:block;color:inherit;font-weight:600;text-decoration:none}
 article small{display:block;margin-top:6px}
 article a.lien{margin-top:8px;color:var(--accent);font-weight:400;font-size:.85rem;word-break:break-all;text-decoration:underline}
+.outils{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}
+input[type=search],select{font:inherit;color:inherit;background:var(--carte);border:1px solid var(--doux);border-radius:6px;padding:9px 12px}
+input[type=search]{flex:1;min-width:200px}
+.vignette{position:relative;cursor:pointer}
+.vignette span{position:absolute;right:8px;bottom:8px;background:#000c;color:#fff;border-radius:4px;padding:1px 6px;font-size:.8rem}
+article button{font-size:.8rem;padding:6px 10px;margin:10px 6px 0 0}
+dialog{width:min(900px,95vw);border:0;border-radius:10px;padding:10px;background:var(--carte);color:var(--texte)}
+dialog::backdrop{background:#000c}
+iframe{width:100%;aspect-ratio:16/9;border:0;display:block;margin-bottom:10px}
 </style>
 <script src="https://accounts.google.com/gsi/client" async></script>
 </head>
@@ -30,12 +39,21 @@ article a.lien{margin-top:8px;color:var(--accent);font-weight:400;font-size:.85r
   <p>Les nouvelles vidéos de tes abonnements, les plus susceptibles de te plaire en premier.</p>
   <button id="bouton">Lier mon compte YouTube</button>
   <label><input type="checkbox" id="tout"> Voir toutes les nouveautés</label>
+  <div class="outils">
+    <input type="search" id="recherche" placeholder="Chercher un titre ou une chaîne" aria-label="Chercher">
+    <select id="liste" aria-label="Liste"><option value="nouveau">Nouveautés</option><option value="plustard">À regarder plus tard</option><option value="vues">Déjà vues</option></select>
+    <select id="tri" aria-label="Tri"><option value="note">Pour toi</option><option value="date">Plus récentes</option><option value="vuesnb">Plus populaires</option></select>
+    <select id="duree" aria-label="Durée"><option value="">Toutes les durées</option><option value="sansshorts">Plus de 3 min (sans Shorts)</option><option value="courtes">10 min maximum</option><option value="longues">Plus de 20 min</option></select>
+    <button id="hasard">Surprends-moi</button>
+    <button id="debloquer">Réafficher les chaînes masquées</button>
+  </div>
   <p id="etat" role="status"></p>
   <div id="videos"></div>
+  <dialog id="lecteur"><iframe id="cadre" allow="autoplay; fullscreen; encrypted-media" allowfullscreen title="Lecteur YouTube"></iframe><button id="fermer">Fermer</button></dialog>
 </main>
 <script>
 // Colle ici ton ID client Google (voir les étapes d'installation)
-const CLIENT_ID = "67640641205-6poapu5b6eqpcievquin2ucq22376k3u.apps.googleusercontent.com;
+const CLIENT_ID = "67640641205-6poapu5b6eqpcievquin2ucq22376k3u.apps.googleusercontent.com";
 const JOURS = 14; // ancienneté maximale des vidéos
 
 let jeton = null, client = null, resultats = [], aDesGouts = false;
@@ -106,7 +124,7 @@ async function charger() {
     aDesGouts = aimees.length > 0;
 
     for (const lot of paquets(recentes, 50)) {
-      const d = await api("videos", {part: "snippet,statistics", id: lot.join(",")});
+      const d = await api("videos", {part: "snippet,statistics,contentDetails", id: lot.join(",")});
       for (const v of d.items) {
         const s = v.snippet;
         const chaine = Math.min(parChaine[s.channelId] || 0, 3);
@@ -138,27 +156,89 @@ function creer(balise, texte, parent) {
   return e;
 }
 
-function afficher() {
-  const liste = resultats.filter(r => $("tout").checked || !aDesGouts || r.raisons.length);
-  $("videos").replaceChildren();
-  for (const {v, raisons} of liste) {
-    const url = "https://www.youtube.com/watch?v=" + v.id;
-    const carte = creer("article", "", $("videos"));
-    const image = creer("img", "", carte);
-    image.src = v.snippet.thumbnails.medium.url;
-    image.alt = "";
-    const bloc = creer("div", "", carte);
-    const titre = creer("a", v.snippet.title, bloc);
-    creer("small", `${v.snippet.channelTitle}, le ${new Date(v.snippet.publishedAt).toLocaleDateString("fr-FR")}`, bloc);
-    if (raisons.length) creer("small", "Pourquoi : " + raisons.join(" ; "), bloc);
-    const lien = creer("a", url, bloc);
-    lien.className = "lien";
-    for (const a of [titre, lien]) Object.assign(a, {href: url, target: "_blank", rel: "noopener"});
-  }
-  dire(liste.length ? `${liste.length} vidéo(s) des ${JOURS} derniers jours.` : "Rien pour l'instant. Coche « Voir toutes les nouveautés ».");
+function lire(cle, defaut) {
+  try { return JSON.parse(localStorage.getItem(cle)) ?? defaut; } catch { return defaut; }
+}
+function ecrire(cle, valeur) {
+  try { localStorage.setItem(cle, JSON.stringify(valeur)); } catch {}
+}
+const vues = new Set(lire("tri_vues", [])), bloquees = new Set(lire("tri_bloquees", []));
+const garde = lire("tri_plustard", {});
+let visibles = [];
+
+function secondes(v) {
+  const m = (v.contentDetails?.duration || "").match(/P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/) || [];
+  return (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0);
+}
+function chrono(t) {
+  const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = String(t % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+}
+function ouvrir(id) {
+  $("cadre").src = `https://www.youtube.com/embed/${id}?autoplay=1`;
+  $("lecteur").showModal();
+}
+function bouton(texte, parent, action) {
+  creer("button", texte, parent).onclick = () => { action(); afficher(); };
 }
 
-$("tout").onchange = () => { if (resultats.length) afficher(); };
+function afficher() {
+  const q = $("recherche").value.trim().toLowerCase(), mode = $("liste").value, duree = $("duree").value, tri = $("tri").value;
+  const source = mode === "plustard" ? Object.values(garde) : resultats.filter(r => vues.has(r.v.id) === (mode === "vues"));
+  visibles = source.filter(r => {
+    const s = r.v.snippet, d = secondes(r.v);
+    if (mode === "nouveau" && (bloquees.has(s.channelId) || !($("tout").checked || !aDesGouts || r.raisons.length))) return false;
+    if (duree === "sansshorts" && d <= 180) return false;
+    if (duree === "courtes" && d > 600) return false;
+    if (duree === "longues" && d <= 1200) return false;
+    return (s.title + " " + s.channelTitle).toLowerCase().includes(q);
+  });
+  const cle = {note: r => r.note, date: r => Date.parse(r.v.snippet.publishedAt), vuesnb: r => +r.v.statistics.viewCount || 0}[tri];
+  visibles.sort((a, b) => cle(b) - cle(a));
+
+  $("videos").replaceChildren();
+  for (const r of visibles) {
+    const {v, raisons} = r, s = v.snippet, url = "https://www.youtube.com/watch?v=" + v.id;
+    const carte = creer("article", "", $("videos"));
+    const vignette = creer("div", "", carte);
+    vignette.className = "vignette";
+    vignette.style.padding = 0;
+    vignette.onclick = () => ouvrir(v.id);
+    const image = creer("img", "", vignette);
+    image.src = s.thumbnails.medium.url;
+    image.alt = "Lire la vidéo";
+    creer("span", chrono(secondes(v)), vignette);
+    const bloc = creer("div", "", carte);
+    const titre = creer("a", s.title, bloc);
+    Object.assign(titre, {href: url, target: "_blank", rel: "noopener"});
+    creer("small", `${s.channelTitle}, le ${new Date(s.publishedAt).toLocaleDateString("fr-FR")}, ${(+v.statistics.viewCount || 0).toLocaleString("fr-FR")} vues`, bloc);
+    if (raisons.length) creer("small", "Pourquoi : " + raisons.join(" ; "), bloc);
+    bouton("Regarder", bloc, () => ouvrir(v.id));
+    bouton(garde[v.id] ? "Retirer de plus tard" : "Plus tard", bloc, () => {
+      garde[v.id] ? delete garde[v.id] : garde[v.id] = r;
+      ecrire("tri_plustard", garde);
+    });
+    bouton(vues.has(v.id) ? "Pas encore vue" : "Déjà vue", bloc, () => {
+      vues.has(v.id) ? vues.delete(v.id) : vues.add(v.id);
+      ecrire("tri_vues", [...vues]);
+    });
+    if (mode === "nouveau") bouton("Masquer la chaîne", bloc, () => {
+      bloquees.add(s.channelId);
+      ecrire("tri_bloquees", [...bloquees]);
+    });
+  }
+  dire(visibles.length ? `${visibles.length} vidéo(s).` : "Aucune vidéo ici. Actualise, ou change les filtres.");
+}
+
+for (const id of ["tout", "liste", "tri", "duree"]) $(id).onchange = afficher;
+$("recherche").oninput = afficher;
+$("hasard").onclick = () => {
+  if (!visibles.length) return dire("Charge d'abord des vidéos.");
+  ouvrir(visibles[Math.floor(Math.random() * visibles.length)].v.id);
+};
+$("debloquer").onclick = () => { bloquees.clear(); ecrire("tri_bloquees", []); afficher(); };
+$("fermer").onclick = () => $("lecteur").close();
+$("lecteur").onclose = () => $("cadre").src = "about:blank";
 $("bouton").onclick = () => {
   if (CLIENT_ID.startsWith("COLLE")) return dire("Il manque l'ID client Google dans le code (ligne CLIENT_ID).");
   if (!window.google) return dire("La connexion Google n'a pas chargé. Recharge la page.");
